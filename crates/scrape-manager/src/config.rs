@@ -2715,6 +2715,22 @@ where
     }
 
     let mut val_for_de = val.clone();
+    // NOTE: Go's YAML decoder sets a null `metrics_path` to `""` instead of keeping the
+    // `/metrics` default, so turn it into `""` before nulls are stripped.
+    if let serde_yaml::Value::Mapping(ref mut map) = val_for_de
+        && let Some(serde_yaml::Value::Sequence(seq)) =
+            map.get_mut(serde_yaml::Value::String("scrape_configs".to_owned()))
+    {
+        for item in seq {
+            if let serde_yaml::Value::Mapping(sc_map) = item
+                && let Some(mp) =
+                    sc_map.get_mut(serde_yaml::Value::String("metrics_path".to_owned()))
+                && mp.is_null()
+            {
+                *mp = serde_yaml::Value::String(String::new());
+            }
+        }
+    }
     strip_null_mapping_values(&mut val_for_de);
     let mut cfg: Config = serde_yaml::from_value(val_for_de).map_err(|e| {
         let msg = e.to_string();
