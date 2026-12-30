@@ -805,6 +805,9 @@ fn metrics_path_is_kept_as_written_and_escaped_only_in_the_url() {
         ("/a%2Fb", "http://h:1/a%252Fb"),
         ("/%zz", "http://h:1/%25zz"),
         ("/x?y", "http://h:1/x%3Fy"),
+        ("/a://b", "http://h:1/a://b"),
+        // Go keeps an explicit empty path and requests `/` (`url.URL.String` prints `http://h:1`).
+        ("", "http://h:1/"),
     ] {
         let cfg = prometheus_scrape_manager::config::load(
             &format!(

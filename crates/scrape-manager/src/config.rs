@@ -709,7 +709,7 @@ pub struct ScrapeConfig {
         deserialize_with = "deserialize_string_or_scalar"
     )]
     pub scrape_failure_log_file: String,
-    /// HTTP resource path from which to fetch metrics (defaults to `/metrics`).
+    /// HTTP resource path from which to fetch metrics (defaults to `/metrics` when omitted).
     #[serde(
         default = "default_metrics_path",
         skip_serializing_if = "String::is_empty",
@@ -1078,10 +1078,8 @@ impl ScrapeConfig {
             }
         }
 
-        // NOTE: Go keeps `metrics_path` as written; `Target.URL` escapes it when building the URL.
-        if self.metrics_path.is_empty() {
-            self.metrics_path = "/metrics".to_owned();
-        }
+        // NOTE: Go keeps `metrics_path` as written, even when empty; `Target.URL` escapes it when
+        // building the URL.
 
         if self.scheme.is_empty() {
             self.scheme = "http".to_owned();
