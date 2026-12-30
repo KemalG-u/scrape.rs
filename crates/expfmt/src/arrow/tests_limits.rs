@@ -197,6 +197,23 @@ fn label_limits_report_the_first_violation_in_go_order() {
             ),
         ),
         (r#"{"m.ü", "ü.名"="x"} 0"#, limits(0, 8, 0), None),
+        // Quoted metric and label names are measured unescaped too.
+        (r#"{"a\n\n"} 0"#, limits(0, 0, 3), None),
+        (
+            r#"{"a\n\n"} 0"#,
+            limits(0, 0, 2),
+            Some(
+                "label_value_length_limit exceeded (metric: a\n\n, label name: __name__, value: \"a\\n\\n\", length: 3, limit: 2)",
+            ),
+        ),
+        (r#"{"m", "aaaaaaaa\n"="x"} 0"#, limits(0, 9, 0), None),
+        (
+            r#"{"m", "aaaaaaaa\n"="x"} 0"#,
+            limits(0, 8, 0),
+            Some(
+                "label_name_length_limit exceeded (metric: m, label name: aaaaaaaa\n, length: 9, limit: 8)",
+            ),
+        ),
         // A classic histogram bucket carries `le`.
         (
             "# TYPE h histogram\nh_bucket{le=\"+Inf\"} 1\nh_sum 1\nh_count 1",
@@ -281,6 +298,9 @@ fn label_limits_measure_normalized_le_and_quantile_values() {
         assert_eq!(decode(histogram), None, "{format:?}");
         let summary = "# TYPE s summary\ns{quantile=\"0.5000000000\"} 1\ns_count 1\n";
         assert_eq!(decode(summary), None, "{format:?}");
+        // `1.2345670` is 9 bytes and becomes `1.234567`, which is at the limit.
+        let at_limit = "# TYPE h histogram\nh_bucket{le=\"1.2345670\"} 1\nh_bucket{le=\"+Inf\"} 1\nh_count 1\n";
+        assert_eq!(decode(at_limit), None, "{format:?}");
         // `12345678` is 8 bytes and becomes `1.2345678e+07`, which Go reports.
         let longer =
             "# TYPE h histogram\nh_bucket{le=\"12345678\"} 1\nh_bucket{le=\"+Inf\"} 1\nh_count 1\n";
@@ -290,6 +310,18 @@ fn label_limits_measure_normalized_le_and_quantile_values() {
                 "label_value_length_limit exceeded (metric: h_bucket, label name: le, value: \"1.2345678e+07\", length: 13, limit: 8)"
             ),
             "{format:?}"
+        );
+        // Go normalizes every `le` label, so a repeated one is within the limit too. The
+        // duplicate label fails the series afterwards.
+        let repeated = "# TYPE h histogram\nh_bucket{le=\"1\",le=\"1.000000000\"} 1\nh_bucket{le=\"+Inf\"} 1\nh_count 1\n";
+        let result = ArrowDecoder::new().decode(
+            format!("{repeated}{eof}").as_bytes(),
+            format,
+            &DecodeOptions::new().with_label_limits(limits(0, 0, 8)),
+        );
+        assert!(
+            matches!(result, Err(DecodeError::DuplicateLabel { .. })),
+            "{format:?} {result:?}"
         );
         // Only the `le` value is normalized.
         let sibling = "# TYPE h histogram\nh_bucket{a=\"123456789\",le=\"1\"} 1\nh_bucket{a=\"1\",le=\"+Inf\"} 1\nh_count 1\n";
@@ -448,21 +480,24 @@ fn label_limits_check_a_replayed_text_series_once() {
     assert!(replayed);
     assert_eq!(samples, 5);
     // The replayed gauge still fails on its first read.
-    let opts = opts.with_label_limits(limits(1, 0, 0));
-    let input = "# TYPE g gauge\ng 1\ng2{a=\"1\"} 1\n";
-    let (result, samples, _) = stream_samples(input.as_bytes(), &Format::TEXT, &opts);
+    let opts = opts.with_label_limits(limits(2, 0, 0));
+    let input = "# TYPE h histogram\nh_bucket{le=\"1\"} 1\nh_bucket{le=\"+Inf\"} 1\nh_sum 1\nh_count 1\n\
+        # TYPE g gauge\ng{a=\"1\",b=\"2\"} 1\n";
+    let (result, samples, replayed) = stream_samples(input.as_bytes(), &Format::TEXT, &opts);
     assert!(
         matches!(
             result,
             Err(DecodeError::LabelLimit(LabelLimitError::LabelLimit {
-                labels: 2,
-                limit: 1,
+                labels: 3,
+                limit: 2,
                 ..
             }))
         ),
         "{result:?}"
     );
-    assert_eq!(samples, 2);
+    // It fails before the chunk split, so it is never replayed.
+    assert!(!replayed);
+    assert_eq!(samples, 5);
 }
 
 /// One composite line with many labels and many buckets is checked in O(labels + buckets).

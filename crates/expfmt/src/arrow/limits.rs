@@ -17,7 +17,7 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
-use crate::parse::unescape_bytes_into;
+use crate::parse::{FloatBuf, normalize_float_value, unescape_bytes_into};
 
 /// Per-series label limits, Prometheus `label_limit`, `label_name_length_limit` and
 /// `label_value_length_limit`. `None` disables a limit, like `0` in the Prometheus config.
@@ -230,44 +230,83 @@ pub(crate) struct LabelScan {
     exceeded: bool,
 }
 
-/// A label name or value as the parser returns it: unescaped, or still escaped in the input.
+/// A label name or value as the parser returns it: unescaped, still escaped in the input, or
+/// the raw value of an `le` or `quantile` label that Go normalizes.
 #[derive(Clone, Copy)]
 pub(crate) struct Text<'a> {
     raw: &'a [u8],
-    escaped: bool,
+    kind: TextKind,
+}
+
+#[derive(Clone, Copy)]
+enum TextKind {
+    Plain,
+    Escaped,
+    FloatLabel,
 }
 
 impl<'a> Text<'a> {
     pub(crate) const fn plain(raw: &'a [u8]) -> Self {
         Self {
             raw,
-            escaped: false,
+            kind: TextKind::Plain,
         }
     }
 
     pub(crate) const fn escaped(raw: &'a [u8]) -> Self {
-        Self { raw, escaped: true }
+        Self {
+            raw,
+            kind: TextKind::Escaped,
+        }
     }
 
-    /// Unescaping only shortens text, and it never empties it.
+    /// The value of an `le` label on a histogram or a `quantile` label on a summary, without
+    /// escapes. It is measured in Go's `normalizeFloatsInLabelValues` form, formatted on the
+    /// stack only when it is measured.
+    pub(crate) const fn float_label(raw: &'a [u8]) -> Self {
+        Self {
+            raw,
+            kind: TextKind::FloatLabel,
+        }
+    }
+
+    /// Unescaping only shortens text, and it never empties it. An empty value is not a float,
+    /// so it is not normalized either.
     const fn is_empty(self) -> bool {
         self.raw.is_empty()
     }
 
-    /// Whether the unescaped text is longer than `limit`. Unescaping only shortens text, so
-    /// only text whose raw form is longer than `limit` is unescaped.
+    /// Whether the text, unescaped or normalized, is longer than `limit`. Unescaping only
+    /// shortens text, so only text whose raw form is longer than `limit` is unescaped.
     fn exceeds(self, limit: usize, scratch: &mut Vec<u8>) -> bool {
-        self.raw.len() > limit
-            && (!self.escaped || unescape_bytes_into(self.raw, true, scratch).len() > limit)
+        match self.kind {
+            TextKind::Plain => self.raw.len() > limit,
+            TextKind::Escaped => {
+                self.raw.len() > limit && unescape_bytes_into(self.raw, true, scratch).len() > limit
+            }
+            TextKind::FloatLabel => {
+                let mut normalized = FloatBuf::default();
+                Self::normalized(self.raw, &mut normalized).len() > limit
+            }
+        }
     }
 
     fn to_string(self, scratch: &mut Vec<u8>) -> String {
-        let bytes = if self.escaped {
-            unescape_bytes_into(self.raw, true, scratch)
-        } else {
-            self.raw
+        let mut normalized = FloatBuf::default();
+        let bytes = match self.kind {
+            TextKind::Plain => self.raw,
+            TextKind::Escaped => unescape_bytes_into(self.raw, true, scratch),
+            TextKind::FloatLabel => Self::normalized(self.raw, &mut normalized),
         };
         String::from_utf8_lossy(bytes).into_owned()
+    }
+
+    /// `raw` in Go's `normalizeFloatsInLabelValues` form, or `raw` when it is not a float.
+    fn normalized<'b>(raw: &'b [u8], buf: &'b mut FloatBuf) -> &'b [u8] {
+        match std::str::from_utf8(raw) {
+            Ok(value) if normalize_float_value(value, buf) => buf.as_str().as_bytes(),
+            _ => raw,
+        }
     }
 }
 

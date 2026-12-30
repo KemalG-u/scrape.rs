@@ -49,7 +49,7 @@ use crate::format::{Format, FormatType, is_open_metrics_20_version};
 use crate::parse::{
     Entry, LabelSpan, METRIC_NAME_LABEL, MetricType, OmScratch, OpenMetrics2Parser,
     OpenMetrics2ParserState, OpenMetricsParser, OpenMetricsParserState, ParseError, Parser,
-    PromParser, PromParserState, normalize_float_label, parse_go_float, unescape_bytes_into,
+    PromParser, PromParserState, parse_go_float, unescape_bytes_into,
 };
 use crate::parse::{ProtobufParser, ProtobufParserState};
 
@@ -1741,39 +1741,27 @@ impl ArrowDecoder {
         opts: &DecodeOptions,
     ) -> Result<(), DecodeError> {
         let (raw_name, label_spans, full_input, _, _) = parser.raw_series_parts();
-        let metric_type = parser.metric_type().1;
-        let float_label = match metric_type {
+        // Normalizing changes only the length of a value, so it is skipped without a value
+        // length limit.
+        let float_label = match parser.metric_type().1 {
+            _ if opts.label_limits.label_value_length_limit.is_none() => None,
             MetricType::Histogram => Some(crate::parse::BUCKET_LABEL),
             MetricType::Summary => Some(crate::parse::QUANTILE_LABEL),
             _ => None,
         };
         // An escaped label name is never `le` or `quantile`, and a value with an escape is not
-        // a float, so the raw bytes are enough to find and normalize the value. A value with an
-        // escape stays escaped so it is measured unescaped.
-        let normalized = float_label.and_then(|label| {
-            let index = label_spans
-                .iter()
-                .position(|span| &full_input[span.name_start..span.name_end] == label.as_bytes())?;
-            let span = &label_spans[index];
-            let raw = std::str::from_utf8(&full_input[span.val_start..span.val_end])
-                .ok()
-                .filter(|raw| !raw.contains('\\'))?;
-            Some((
-                index,
-                normalize_float_label(metric_type, label, std::borrow::Cow::Borrowed(raw)),
-            ))
-        });
-        let labels = label_spans.iter().enumerate().map(|(index, span)| {
-            let value = match &normalized {
-                Some((normalized_index, value)) if *normalized_index == index => {
-                    Text::plain(value.as_bytes())
-                }
-                _ => Text::escaped(&full_input[span.val_start..span.val_end]),
+        // a float, so it stays escaped and is measured unescaped.
+        let labels = label_spans.iter().map(|span| {
+            let name = &full_input[span.name_start..span.name_end];
+            let value = &full_input[span.val_start..span.val_end];
+            let value = if float_label.is_some_and(|label| name == label.as_bytes())
+                && !value.contains(&b'\\')
+            {
+                Text::float_label(value)
+            } else {
+                Text::escaped(value)
             };
-            (
-                Text::escaped(&full_input[span.name_start..span.name_end]),
-                value,
-            )
+            (Text::escaped(name), value)
         });
         opts.label_limits.check(
             Text::escaped(raw_name),
