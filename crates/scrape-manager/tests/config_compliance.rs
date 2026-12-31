@@ -795,3 +795,168 @@ fn test_common_http_and_tls_config_compliance() {
         );
     }
 }
+
+/// Every boolean (`@B`) and integer (`@I`) field of the config.
+const BOOL_AND_INT_FIELDS: &str = r#"
+global:
+  sample_limit: @I
+  target_limit: @I
+  label_limit: @I
+  label_name_length_limit: @I
+  label_value_length_limit: @I
+  keep_dropped_targets: @I
+  scrape_native_histograms: @B
+  always_scrape_classic_histograms: @B
+  convert_classic_histograms_to_nhcb: @B
+  extra_scrape_metrics: @B
+runtime:
+  gogc: @I
+storage:
+  exemplars:
+    max_exemplars: @I
+tracing:
+  insecure: @B
+otlp:
+  promote_all_resource_attributes: @B
+  keep_identifying_resource_attributes: @B
+  convert_histograms_to_nhcb: @B
+  label_name_underscore_sanitization: @B
+  label_name_preserve_multiple_underscores: @B
+  promote_scope_metadata: @B
+remote_write:
+- send_exemplars: @B
+  send_native_histograms: @B
+  round_digits_milliseconds: @B
+  queue_config:
+    capacity: @I
+    max_shards: @I
+    min_shards: @I
+    max_samples_per_send: @I
+    retry_on_http_429: @B
+  metadata_config:
+    send: @B
+    max_samples_per_send: @I
+  sigv4:
+    use_fips_sts: @B
+remote_read:
+- read_recent: @B
+  filter_external_labels: @B
+scrape_configs:
+- job_name: a
+  honor_labels: @B
+  honor_timestamps: @B
+  track_timestamps_staleness: @B
+  enable_compression: @B
+  sample_limit: @I
+  target_limit: @I
+  label_limit: @I
+  label_name_length_limit: @I
+  label_value_length_limit: @I
+  keep_dropped_targets: @I
+  native_histogram_bucket_limit: @I
+  scrape_native_histograms: @B
+  always_scrape_classic_histograms: @B
+  convert_classic_histograms_to_nhcb: @B
+  extra_scrape_metrics: @B
+  follow_redirects: @B
+  enable_http2: @B
+  proxy_from_environment: @B
+  tls_config:
+    insecure_skip_verify: @B
+  relabel_configs:
+  - modulus: @I
+  aws_sd_configs: [{port: @I, request_concurrency: @I}]
+  azure_sd_configs: [{port: @I}]
+  consul_sd_configs: [{allow_stale: @B}]
+  digitalocean_sd_configs: [{port: @I}]
+  dns_sd_configs: [{port: @I}]
+  docker_sd_configs: [{port: @I, match_first_network: @B}]
+  dockerswarm_sd_configs: [{port: @I}]
+  ec2_sd_configs: [{port: @I}]
+  ecs_sd_configs: [{port: @I, request_concurrency: @I}]
+  elasticache_sd_configs: [{port: @I}]
+  gce_sd_configs: [{port: @I}]
+  hetzner_sd_configs: [{port: @I}]
+  ionos_sd_configs: [{port: @I}]
+  kubernetes_sd_configs:
+  - namespaces: {own_namespace: @B}
+    attach_metadata: {node: @B, namespace: @B, deployment: @B, job: @B, cronjob: @B}
+  linode_sd_configs: [{port: @I}]
+  nomad_sd_configs: [{allow_stale: @B}]
+  oci_sd_configs: [{port: @I}]
+  openstack_sd_configs: [{port: @I, all_tenants: @B}]
+  outscale_sd_configs: [{port: @I}]
+  puppetdb_sd_configs: [{port: @I, include_parameters: @B}]
+  scaleway_sd_configs: [{port: @I}]
+  stackit_sd_configs: [{port: @I}]
+  triton_sd_configs: [{port: @I, version: @I}]
+  vultr_sd_configs: [{port: @I}]
+"#;
+
+#[test]
+fn yaml11_scalars_load_in_every_bool_and_int_field() {
+    let parse = |yaml: &str| {
+        let value: serde_yaml::Value = serde_yaml::from_str(yaml).unwrap();
+        serde_yaml::from_value::<Config>(value)
+    };
+    let with = |bool: &str, int: &str| {
+        parse(&BOOL_AND_INT_FIELDS.replace("@B", bool).replace("@I", int)).unwrap()
+    };
+    assert_eq!(with("yes", "1_0"), with("true", "10"));
+    assert_eq!(with("off", "1e+1"), with("false", "10"));
+
+    // An unknown key would be ignored in some sections, so make sure that each field is read.
+    let mut rest = BOOL_AND_INT_FIELDS;
+    let mut before = String::new();
+    while let Some(at) = rest.find('@') {
+        before.push_str(&rest[..at]);
+        let after = &rest[at + 2..];
+        let yaml = format!("{before}[]{after}")
+            .replace("@B", "true")
+            .replace("@I", "10");
+        assert!(parse(&yaml).is_err(), "{}", before.lines().last().unwrap());
+        before.push_str(if rest[at..].starts_with("@B") {
+            "true"
+        } else {
+            "10"
+        });
+        rest = after;
+    }
+}
+
+#[test]
+fn yaml11_scalars_load_like_go() {
+    let sample = |scalars: &str| {
+        load(
+            &format!("scrape_configs:\n- job_name: a\n  {scalars}\n"),
+            false,
+        )
+        .map(|cfg| {
+            (
+                cfg.scrape_configs[0].honor_labels,
+                cfg.scrape_configs[0].sample_limit,
+            )
+        })
+    };
+    for (scalars, want) in [
+        ("honor_labels: yes", (true, 0)),
+        ("honor_labels: on", (true, 0)),
+        ("honor_labels: y", (true, 0)),
+        ("honor_labels: no", (false, 0)),
+        ("sample_limit: 5e+2", (false, 500)),
+        ("sample_limit: 500.0", (false, 500)),
+        ("sample_limit: 1.5", (false, 1)),
+        ("sample_limit: 1_000", (false, 1000)),
+    ] {
+        assert_eq!(sample(scalars).unwrap(), want, "{scalars}");
+    }
+    for scalars in [
+        "honor_labels: \"true\"",
+        "honor_labels: 1",
+        "sample_limit: \"500\"",
+        "sample_limit: -1",
+        "sample_limit: 1k",
+    ] {
+        assert!(sample(scalars).is_err(), "{scalars}");
+    }
+}

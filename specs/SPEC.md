@@ -314,6 +314,15 @@ The optional `metrics` feature of `prometheus-scrape-manager` records the manage
 - Every histogram has native buckets with Prometheus's settings: bucket factor `1.1` (schema 3), at most 100 buckets, and a one hour minimum reset duration. The sync, interval, and refresh histograms keep Prometheus's classic buckets `{0.01, 0.1, 1, 10}`. Prometheus registers `prometheus_target_scrape_duration_seconds` without classic buckets, and `client_golang` still writes its `+Inf` bucket in the text formats. Here it has an empty classic bucket list, which encodes as the same `+Inf` bucket, because the OpenMetrics text encoder of `prometheus-client` rejects a histogram with native buckets only. Native buckets are exposed only by the Prometheus protobuf encoder (`prometheus-client` feature `prometheus_protobuf`).
 - `prometheus-client` has no summary type, so the summaries Prometheus registers next to these histograms (`prometheus_target_interval_length_seconds`, `prometheus_target_sync_length_seconds`, and `prometheus_sd_refresh_duration_seconds`) are not exposed. Prometheus metrics without a source here are not registered either: scrape pool creation and reload counters and `prometheus_target_reload_length_seconds` (managers are rebuilt instead of reloaded), target and label limits, sample limits and the appender's sample and exemplar rejections (no storage), `prometheus_target_scrapes_cache_flush_forced_total` and the metadata cache gauges (no scrape cache), `prometheus_target_scrape_pool_symboltable_items`, and `prometheus_sd_failed_configs` (`Scraper::from_config` fails instead). `DnsDiscovery` takes no metrics, so `prometheus_sd_dns_lookups_total` and `prometheus_sd_dns_lookup_failures_total` are not registered yet.
 
+### Config YAML scalars
+
+Prometheus loads its config with [`go.yaml.in/yaml/v2`](https://github.com/yaml/go-yaml/blob/v2.4.4/resolve.go), which follows YAML 1.1, and `serde_yaml` follows YAML 1.2. Every boolean and integer field of `scrape-manager` configs and `modulus` of a relabel config go through `prometheus_relabel::yaml_scalar`, which accepts the values Go accepts:
+
+- Booleans: `yes`, `no`, `on`, `off`, `y`, and `n` besides `true` and `false`, each in lowercase and uppercase, and the words also capitalized.
+- Integers: floats, truncated toward zero (`5e+2`, `1.5`), `_` separators (`1_000`), uppercase base prefixes (`0X1F`), and octal numbers with a leading zero (`010` is 8). A negative float in an unsigned field becomes 0, like in Go on arm64; the result of that conversion depends on the platform in Go.
+
+Differences from Go: `serde_yaml` does not report if a scalar was quoted, so a quoted YAML 1.1 form such as `'yes'` or `"1_000"` loads here and fails in Go. Quoted `"true"` and `"500"` fail in both. A YAML 1.1 form with an explicit tag, such as `!!bool yes`, and an integer over 64 bits without `_`, such as `18446744073709551616`, load in Go and fail here, because `serde_yaml` rejects them before a field sees them.
+
 ## Testing and verification
 
 ### Test corpus from `prometheus/prometheus` and `prometheus/common`
