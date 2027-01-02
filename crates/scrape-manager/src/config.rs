@@ -20,7 +20,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use prometheus_relabel::yaml_scalar::{
-    deserialize_bool, deserialize_int, deserialize_opt_bool, deserialize_opt_int,
+    deserialize_bool, deserialize_float, deserialize_int, deserialize_opt_bool, deserialize_opt_int,
 };
 use prometheus_relabel::{Config as RelabelConfig, TargetPopulateConfig, ValidationScheme};
 use regex::Regex;
@@ -822,7 +822,10 @@ pub struct ScrapeConfig {
     )]
     pub native_histogram_bucket_limit: u64,
     /// Minimum factor for native histogram bucket boundaries.
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        skip_serializing_if = "is_zero_f64",
+        deserialize_with = "deserialize_float"
+    )]
     pub native_histogram_min_bucket_factor: f64,
     /// Whether to scrape native histograms.
     #[serde(
@@ -2110,7 +2113,10 @@ pub struct TsdbConfig {
     )]
     pub out_of_order_time_window: i64,
     /// Stale series compaction threshold (`[0, 1]`).
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        skip_serializing_if = "is_zero_f64",
+        deserialize_with = "deserialize_float"
+    )]
     pub stale_series_compaction_threshold: f64,
     /// TSDB retention limits.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -2174,7 +2180,10 @@ pub struct TsdbRetentionConfig {
     )]
     pub size: ByteSize,
     /// Disk usage percentage retention (`[0, 100]`).
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        skip_serializing_if = "is_zero_f64",
+        deserialize_with = "deserialize_float"
+    )]
     pub percentage: f64,
 }
 
@@ -2273,7 +2282,10 @@ pub struct TracingConfig {
     )]
     pub endpoint: String,
     /// Trace sampling fraction (`[0, 1]`).
-    #[serde(skip_serializing_if = "is_zero_f64")]
+    #[serde(
+        skip_serializing_if = "is_zero_f64",
+        deserialize_with = "deserialize_float"
+    )]
     pub sampling_fraction: f64,
     /// Whether to disable TLS.
     #[serde(

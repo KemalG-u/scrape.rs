@@ -323,12 +323,14 @@ The optional `metrics` feature of `prometheus-scrape-manager` records the manage
 
 ### Config YAML scalars
 
-Prometheus loads its config with [`go.yaml.in/yaml/v2`](https://github.com/yaml/go-yaml/blob/v2.4.4/resolve.go), which follows YAML 1.1, and `serde_yaml` follows YAML 1.2. Every boolean and integer field of `scrape-manager` configs and `modulus` of a relabel config go through `prometheus_relabel::yaml_scalar`, which accepts the values Go accepts:
+Prometheus loads its config with [`go.yaml.in/yaml/v2`](https://github.com/yaml/go-yaml/blob/v2.4.4/resolve.go), which follows YAML 1.1, and `serde_yaml` follows YAML 1.2. The boolean, integer, and floating-point fields of `scrape-manager` configs and `modulus` of a relabel config use `prometheus_relabel::yaml_scalar` to read YAML 1.1 forms:
 
 - Booleans: `yes`, `no`, `on`, `off`, `y`, and `n` besides `true` and `false`, each in lowercase and uppercase, and the words also capitalized.
-- Integers: floats, truncated toward zero (`5e+2`, `1.5`), `_` separators (`1_000`), uppercase base prefixes (`0X1F`), and octal numbers with a leading zero (`010` is 8). A negative float in an unsigned field becomes 0, like in Go on arm64; the result of that conversion depends on the platform in Go.
+- Numbers: `_` separators (`1_000`, `.5_0`), uppercase base prefixes (`0X1F`), and octal numbers with a leading zero (`010` is 8). Floating-point fields accept integers and floats. Integer fields truncate floats toward zero.
 
-Differences from Go: `serde_yaml` does not report if a scalar was quoted, so a quoted YAML 1.1 form such as `'yes'` or `"1_000"` loads here and fails in Go. Quoted `"true"` and `"500"` fail in both. A YAML 1.1 form with an explicit tag, such as `!!bool yes`, and an integer over 64 bits without `_`, such as `18446744073709551616`, load in Go and fail here, because `serde_yaml` rejects them before a field sees them.
+For `u64` and `i64`, floats at or below the integer maximum rounded to `f64` are cast with clamping at both ends. Larger floats and NaN fail. Go's conversions can give different results on arm64 and amd64 for out-of-range floats, including negative floats outside the unsigned range. Rust applies the same clamping rule on all platforms. For example, `9223372036854775807.0` loads as `i64::MAX` for `max_exemplars` here, and Go's YAML loader on amd64 decodes it as `i64::MIN`. Go's YAML loader (`config.Load`, using go-yaml) accepts `1.5` in an integer field and truncates it to `1`. When reading JSON as JSON, Go's `encoding/json` rejects `{"modulus": 1.5}` for an integer field and `{"skip": "yes"}` for a boolean field. Here they load as `1` and `true`, respectively.
+
+`serde_yaml` passes quotes, `!!str`, and block scalars as strings. YAML 1.1 forms in those strings, such as `'yes'`, `!!str 1_000`, or `1_000` in a `|-` block, load here and fail in Go. JSON strings such as `"1_000"` behave the same way. The strings `"true"` and `"500"` fail in both. A YAML 1.1 form with an explicit tag, such as `!!bool yes`, and an integer over 64 bits without `_`, such as `18446744073709551616`, load in Go and fail here, because `serde_yaml` rejects them before a field sees them.
 
 ## Testing and verification
 

@@ -11,13 +11,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! `deserialize_with` helpers that read YAML scalars into boolean and integer fields like
+//! `deserialize_with` helpers that read YAML scalars into boolean, integer, and float fields like
 //! [`go.yaml.in/yaml/v2`](https://github.com/yaml/go-yaml/blob/v2.4.4/resolve.go), the decoder Prometheus loads
 //! its config with. It follows YAML 1.1, while `serde_yaml` follows YAML 1.2.
 //!
-//! NOTE: `serde_yaml` does not tell a visitor if a string scalar was quoted. A string that `serde_yaml` would have
-//! resolved to a boolean or a number was quoted and fails, as in Go. A quoted YAML 1.1 form, such as `'yes'` or
-//! `"1_000"`, is accepted, although Go rejects it.
+//! NOTE: `serde_yaml` passes quoted scalars, `!!str` scalars, and block scalars as strings. A YAML 1.1 form
+//! such as `'yes'` or `"1_000"` is accepted in those styles, although Go rejects it. Strings like `"true"`
+//! and `"500"` fail in both.
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -25,9 +25,11 @@ use std::marker::PhantomData;
 use serde::de::{self, Unexpected, Visitor};
 use serde::{Deserialize, Deserializer};
 
-/// Integer types of config fields, with the float conversion of Go's `reflect.Value.SetInt` and `SetUint` callers.
+/// Integer types accepted by the config scalar reader.
 pub trait ConfigInt: TryFrom<i128> {
-    /// Truncates `v` toward zero, or returns `None` if it does not fit.
+    /// Truncates `v` toward zero. The `u64` and `i64` casts clamp at both ends.
+    /// Go's result out of range depends on the platform.
+    /// Values above the integer maximum rounded to `f64`, NaN, and results outside narrower types fail.
     fn from_float(v: f64) -> Option<Self>;
 }
 
@@ -35,7 +37,7 @@ macro_rules! impl_config_int {
     ($($int:ty => $wide:ty),+) => {$(
         impl ConfigInt for $int {
             fn from_float(v: f64) -> Option<Self> {
-                // Go only checks the upper limit. `as` saturates below the lower one.
+                // Go checks the upper bound before casting. Rust's `as` saturates at the bounds.
                 if v <= <$wide>::MAX as f64 {
                     Self::try_from(v as $wide).ok()
                 } else {
@@ -80,6 +82,11 @@ pub fn deserialize_opt_int<'de, D: Deserializer<'de>, T: ConfigInt>(
     );
 
     Ok(Option::deserialize(deserializer)?.map(|Scalar(v)| v))
+}
+
+/// Reads an `f64`, including integers, `_` separators, and `0` octal prefixes.
+pub fn deserialize_float<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    deserializer.deserialize_any(FloatVisitor)
 }
 
 struct BoolVisitor;
@@ -142,6 +149,36 @@ impl<T: ConfigInt> Visitor<'_> for IntVisitor<T> {
     }
 }
 
+struct FloatVisitor;
+
+impl Visitor<'_> for FloatVisitor {
+    type Value = f64;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("f64")
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<f64, E> {
+        Ok(v as f64)
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<f64, E> {
+        Ok(v as f64)
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<f64, E> {
+        Ok(v)
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<f64, E> {
+        match parse_yaml11_number(v) {
+            Some(Number::Int(int)) => Ok(int as f64),
+            Some(Number::Float(float)) => Ok(float),
+            None => Err(E::invalid_type(Unexpected::Str(v), &self)),
+        }
+    }
+}
+
 enum Number {
     Int(i128),
     Float(f64),
@@ -150,7 +187,16 @@ enum Number {
 /// Parses the numbers that are plain integers or floats in `yaml/v2` and strings in `serde_yaml`: those with `_`
 /// separators, an uppercase base prefix, or a leading zero. Returns `None` for all other strings.
 fn parse_yaml11_number(s: &str) -> Option<Number> {
-    if !s.starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-') {
+    if !s.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '+' | '-' | '.')) {
+        return None;
+    }
+    // Go passes dot-leading scalars to ParseFloat with the underscores still in place.
+    if s.starts_with('.')
+        && (s.ends_with('_')
+            || s.as_bytes()
+                .windows(3)
+                .any(|w| w[1] == b'_' && !(w[0].is_ascii_digit() && w[2].is_ascii_digit())))
+    {
         return None;
     }
     let plain = s.replace('_', "");
@@ -211,6 +257,12 @@ mod tests {
         v: Option<i64>,
     }
 
+    #[derive(Debug, Deserialize)]
+    struct Float {
+        #[serde(deserialize_with = "deserialize_float")]
+        v: f64,
+    }
+
     // Goes through `serde_yaml::Value`, like `config::load` in `prometheus-scrape-manager`.
     fn read<T: DeserializeOwned>(scalar: &str) -> Result<T, String> {
         let value: serde_yaml::Value =
@@ -257,8 +309,8 @@ mod tests {
         assert!(read::<Int<u64>>("~").is_err());
     }
 
-    /// Expected values come from `config.Load` of Prometheus v0.315.1 for `sample_limit` (`uint`) and
-    /// `max_exemplars` (`int64`).
+    /// Scalar decoding for Prometheus v0.315.1's `sample_limit` (`uint`) and `max_exemplars` (`int64`),
+    /// before config validation.
     #[test]
     fn int_scalars_match_go() {
         const MAX: u64 = u64::MAX;
@@ -272,10 +324,12 @@ mod tests {
             ("1.", Some(1), Some(1)),
             ("1.5", Some(1), Some(1)),
             (".5", Some(0), Some(0)),
+            (".5_0", Some(0), Some(0)),
+            ("._5", None, None),
+            (".5_", None, None),
             ("1e-1", Some(0), Some(0)),
             ("-0.5", Some(0), Some(0)),
             ("-1", None, Some(-1)),
-            ("-1.5", Some(0), Some(-1)),
             ("1_000", Some(1000), Some(1000)),
             ("+1_000", Some(1000), Some(1000)),
             ("-1_000", None, Some(-1000)),
@@ -301,15 +355,12 @@ mod tests {
             ("0b1_0", Some(2), Some(2)),
             ("18446744073709551615", Some(MAX), None),
             ("18_446_744_073_709_551_615", Some(MAX), None),
-            ("18_446_744_073_709_551_616", Some(MAX), None),
             ("9223372036854775807", Some(i64::MAX as u64), Some(i64::MAX)),
             ("9223372036854775808", Some(1 << 63), None),
-            ("9223372036854775807.0", Some(1 << 63), Some(i64::MAX)),
             ("1e19", Some(10_000_000_000_000_000_000), None),
             ("1e20", None, None),
-            ("-1e19", Some(0), Some(i64::MIN)),
+            ("99_999_999_999_999_999_999_999", None, None),
             (".inf", None, None),
-            ("-.inf", Some(0), Some(i64::MIN)),
             (".nan", None, None),
             ("1e400", None, None),
             ("1_0e400", None, None),
@@ -338,10 +389,18 @@ mod tests {
             ("+-1", None, None),
             ("+-1_0", None, None),
             ("+_inf", None, None),
+            ("-_inf", None, None),
             ("-_nan", None, None),
             ("1_0 ", Some(10), Some(10)),
             ("'1_0 0'", None, None),
             ("\"\"", None, None),
+            // These pairs match Go on arm64 only. The signed result differs on amd64 for
+            // `9223372036854775807.0` (max_exemplars). The other differences are unsigned.
+            ("-1.5", Some(0), Some(-1)),
+            ("-1e19", Some(0), Some(i64::MIN)),
+            ("-.inf", Some(0), Some(i64::MIN)),
+            ("9223372036854775807.0", Some(1 << 63), Some(i64::MAX)),
+            ("18_446_744_073_709_551_616", Some(MAX), None),
         ];
         for &(scalar, unsigned, signed) in cases {
             assert_eq!(
@@ -363,6 +422,31 @@ mod tests {
     }
 
     #[test]
+    fn float_scalars_match_go() {
+        for (scalar, expected) in [
+            ("500", 500.0),
+            ("-500", -500.0),
+            ("1.5", 1.5),
+            ("1e-1", 0.1),
+            ("1_000", 1000.0),
+            ("010", 8.0),
+            ("0X1F", 31.0),
+            ("1_0.5", 10.5),
+            (".5_0", 0.5),
+            (".inf", f64::INFINITY),
+            ("-.inf", f64::NEG_INFINITY),
+        ] {
+            assert_eq!(read::<Float>(scalar).unwrap().v, expected, "{scalar}");
+        }
+        assert!(read::<Float>(".nan").unwrap().v.is_nan());
+        for scalar in [
+            "._5", ".5_", "'1.5'", "yes", "true", "-_inf", "1_0e400", "~",
+        ] {
+            assert!(read::<Float>(scalar).is_err(), "{scalar}");
+        }
+    }
+
+    #[test]
     fn i32_rejects_values_out_of_range() {
         assert_eq!(read::<Int<i32>>("2_147_483_647.9").unwrap().v, i32::MAX);
         assert_eq!(read::<Int<i32>>("-2147483648").unwrap().v, i32::MIN);
@@ -377,11 +461,13 @@ mod tests {
         }
     }
 
-    // Go rejects these. `serde_yaml` hides the quotes, see the module docs.
+    // Go rejects these string scalars. See the module docs.
     #[test]
     fn quoted_yaml11_forms_are_accepted() {
         assert!(read::<Bool>("'yes'").unwrap().v);
         assert_eq!(read::<Int<u64>>("\"1_000\"").unwrap().v, 1000);
+        assert_eq!(read::<Float>("!!str 1_000").unwrap().v, 1000.0);
+        assert_eq!(read::<Int<u64>>("|-\n  1_000\n").unwrap().v, 1000);
     }
 
     #[test]
